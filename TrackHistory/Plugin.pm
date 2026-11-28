@@ -42,6 +42,9 @@ my $schemaReady;
 my @pendingInserts;
 my $flushScheduled;
 
+# Last play reported via CLI, per client_id: { url => ..., played => ... }.
+my %lastReported;
+
 sub getDisplayName {
 	return 'PLUGIN_TRACKHISTORY';
 }
@@ -71,6 +74,13 @@ sub initPlugin {
 	Slim::Control::Request::subscribe(
 		\&_onRescanDone,
 		[['rescan'], ['done']],
+	);
+
+	# Plays that LMS never sees as "newsong", eg. tracks streamed by a Subsonic
+	# API plugin. See cliReportPlayback.
+	Slim::Control::Request::addDispatch(
+		['trackhistory', 'reportplayback', '_track'],
+		[0, 0, 1, \&cliReportPlayback],
 	);
 }
 
@@ -221,9 +231,7 @@ sub newsongCallback {
 
 	# If we don't have a usable duration, record immediately (best effort).
 	if ( !$checktime ) {
-		_recordPlay($client, $track, $meta, {
-			checktime => 0,
-		});
+		_recordPlay($client, $track, $meta);
 		return;
 	}
 
@@ -277,69 +285,64 @@ sub _checkPlayed {
 		return;
 	}
 
-	_recordPlay($client, $track, $meta, {
-		checktime => $checktime,
-	});
+	_recordPlay($client, $track, $meta);
 }
 
 sub _recordPlay {
-	my ( $client, $track, $meta, $opts ) = @_;
-	$opts ||= {};
+	my ( $client, $track, $meta ) = @_;
 
-	# Don't attempt DB writes while scanner is running; queue and retry later.
+	my $master     = $client->master;
+	my $url        = ($meta->{url} || $track->url);
+	my $changeTime = int($master->pluginData('trackhistory_playlist_change_time') || $client->currentPlaylistChangeTime() || 0);
+
+	# Avoid duplicates if multiple callbacks fire.
+	my $lastRecorded = $master->pluginData('trackhistory_last_recorded') || {};
+	if ( ref $lastRecorded eq 'HASH' ) {
+		if ( ($lastRecorded->{playlist_change_time} || 0) == $changeTime && ($lastRecorded->{url} || '') eq $url ) {
+			return;
+		}
+	}
+
+	my $rating = exists $meta->{rating_at_start} ? $meta->{rating_at_start} : eval { $track->rating };
+
+	_storeRow(_buildRow($track, $url, time(), $rating, $client->id)) || return;
+
+	$master->pluginData(trackhistory_last_recorded => {
+		playlist_change_time => $changeTime,
+		url                  => $url,
+	});
+
+	main::INFOLOG && $log->is_info && $log->info("Recorded play: " . ($meta->{title} || eval { $track->title } || $url));
+}
+
+# TrackStat-compatible fields: url, urlmd5, musicbrainz_id, played, rating (+ client_id).
+sub _buildRow {
+	my ( $track, $url, $played, $rating, $clientId ) = @_;
+
+	return {
+		url            => $url,
+		urlmd5         => eval { $track->urlmd5 } || md5_hex($url),
+		musicbrainz_id => eval { $track->musicbrainz_id } || undef,
+		played         => $played,
+		rating         => $rating,
+		client_id      => $clientId,
+	};
+}
+
+# Write a row now, or queue it while the scanner runs or the DB is locked.
+# Returns 'recorded' or 'queued', undef on failure.
+sub _storeRow {
+	my ($row) = @_;
+
 	if ( Slim::Music::Import->stillScanning ) {
-		# Still do dedup bookkeeping to avoid repeated queueing for the same play instance.
-		my $master     = $client->master;
-		my $changeTime = int($master->pluginData('trackhistory_playlist_change_time') || $client->currentPlaylistChangeTime() || 0);
-		$master->pluginData(trackhistory_last_recorded => {
-			playlist_change_time => $changeTime,
-			url                  => ($meta->{url} || $track->url),
-		});
-
-		# Build row now (rating/urlmd5 etc. at time of "played").
-		my $url      = ($meta->{url} || $track->url);
-		my $urlmd5   = eval { $track->urlmd5 } || md5_hex($url);
-		my $mbid     = eval { $track->musicbrainz_id } || undef;
-		my $rating   = exists $meta->{rating_at_start} ? $meta->{rating_at_start} : eval { $track->rating };
-		my $playedAt = time();
-
-		_queueInsert({
-			url           => $url,
-			urlmd5        => $urlmd5,
-			musicbrainz_id=> $mbid,
-			played        => $playedAt,
-			rating        => $rating,
-			client_id     => $client->id,
-		});
-
-		return;
+		_queueInsert($row);
+		return 'queued';
 	}
 
 	return unless _ensureSchema();
 
 	my $dbh = Slim::Schema->dbh;
 	return unless $dbh;
-
-	my $master = $client->master;
-	my $started_at = int($master->pluginData('trackhistory_started_at') || time());
-	my $played_at  = time();
-	my $changeTime = int($master->pluginData('trackhistory_playlist_change_time') || $client->currentPlaylistChangeTime() || 0);
-
-	# Avoid duplicates if multiple callbacks fire.
-	my $lastRecorded = $master->pluginData('trackhistory_last_recorded') || {};
-	if ( ref $lastRecorded eq 'HASH' ) {
-		if ( ($lastRecorded->{playlist_change_time} || 0) == $changeTime && ($lastRecorded->{url} || '') eq ($meta->{url} || $track->url) ) {
-			return;
-		}
-	}
-
-	my $url = ($meta->{url} || $track->url);
-
-	# TrackStat-compatible fields (see wiki link in README/description):
-	# url, urlmd5, musicbrainz_id, played, rating.
-	my $urlmd5 = eval { $track->urlmd5 } || md5_hex($url);
-	my $mbid   = eval { $track->musicbrainz_id } || undef;
-	my $rating = exists $meta->{rating_at_start} ? $meta->{rating_at_start} : eval { $track->rating };
 
 	my $sql = qq{
 		INSERT INTO persistentdb.track_history
@@ -350,39 +353,121 @@ sub _recordPlay {
 	eval {
 		my $sth = $dbh->prepare_cached($sql);
 		$sth->execute(
-			$url,
-			$urlmd5,
-			$mbid,
-			$played_at,
-			$rating,
-			$client->id,
+			$row->{url},
+			$row->{urlmd5},
+			$row->{musicbrainz_id},
+			$row->{played},
+			$row->{rating},
+			$row->{client_id},
 		);
 	};
 
 	if ( $@ ) {
 		# If DB is locked (eg. scanner has a long-running write txn), queue and retry.
 		if ( $@ =~ /database is locked/i ) {
-			_queueInsert({
-				url            => $url,
-				urlmd5         => $urlmd5,
-				musicbrainz_id => $mbid,
-				played         => $played_at,
-				rating         => $rating,
-				client_id      => $client->id,
-			});
-			return;
+			_queueInsert($row);
+			return 'queued';
 		}
 
 		$log->error("Failed to write track_history row: $@");
 		return;
 	}
 
-	$master->pluginData(trackhistory_last_recorded => {
-		playlist_change_time => $changeTime,
-		url                  => ($meta->{url} || $track->url),
-	});
+	return 'recorded';
+}
 
-	main::INFOLOG && $log->is_info && $log->info("Recorded play: " . ($meta->{title} || eval { $track->title } || $track->url));
+# [<playerid>] trackhistory reportplayback <trackid|url> [client_id:<id>] [played:<epoch>] [percent:<0-100>] [rating:<0-100>]
+#
+# Records a play the caller has already judged complete (the caller owns the
+# "played long enough" decision; pass percent: to have the played_percent pref
+# checked too). The same filters as for player playback apply: enabled,
+# min_track_secs and include_remote. client_id defaults to the request's player.
+#
+# Result: recorded (1|0), status (recorded|queued|skipped) and, if skipped, reason.
+sub cliReportPlayback {
+	my $request = shift;
+
+	my $skip = sub {
+		my ($reason) = @_;
+		main::DEBUGLOG && $log->is_debug && $log->debug("reportplayback skipped: $reason");
+		$request->addResult('recorded', 0);
+		$request->addResult('status', 'skipped');
+		$request->addResult('reason', $reason);
+		$request->setStatusDone();
+	};
+
+	my $trackParam = $request->getParam('_track');
+	my $played     = $request->getParam('played');
+	my $percent    = $request->getParam('percent');
+	my $rating     = $request->getParam('rating');
+	my $clientId   = $request->getParam('client_id');
+
+	if ( !defined $clientId || $clientId eq '' ) {
+		my $client = $request->client();
+		$clientId = $client ? $client->id : undef;
+	}
+
+	if ( !defined $trackParam || $trackParam eq ''
+		|| ( defined $played  && $played  !~ /^\d+$/ )
+		|| ( defined $percent && ($percent !~ /^\d+(?:\.\d+)?$/ || $percent > 100) )
+		|| ( defined $rating  && ($rating  !~ /^\d+$/ || $rating > 100) )
+	) {
+		$request->setStatusBadParams();
+		return;
+	}
+
+	return $skip->('disabled') unless $prefs->get('enabled');
+
+	my $track = $trackParam =~ /^\d+$/
+		? Slim::Schema->find('Track', $trackParam)
+		: Slim::Schema->objectForUrl({ url => $trackParam });
+
+	return $skip->('unknown_track') unless blessed($track);
+
+	my $url      = $track->url;
+	my $duration = _num(eval { $track->secs }, 0);
+
+	return $skip->('remote') if eval { $track->remote } && !$prefs->get('include_remote');
+
+	return $skip->('too_short') if $duration && $duration < _num($prefs->get('min_track_secs'), 30);
+
+	if ( defined $percent ) {
+		my $threshold = int(_num($prefs->get('played_percent'), 50));
+		$threshold = 50 if $threshold <= 0 || $threshold > 100;
+		return $skip->('below_threshold') if $percent < $threshold;
+	}
+
+	my $now = time();
+	$played = $now if !$played;
+	return $skip->('in_future') if $played > $now + 60;
+
+	# Clients may report the same play twice. A second play of a track can't
+	# have completed before the played threshold of the first.
+	my $key  = defined $clientId ? $clientId : '';
+	my $last = $lastReported{$key};
+	if ( $last && $last->{url} eq $url ) {
+		my $window = _playedThresholdSeconds($duration) || _num($prefs->get('min_track_secs'), 30);
+		return $skip->('duplicate') if abs($played - $last->{played}) < $window;
+	}
+
+	$rating = eval { $track->rating } if !defined $rating;
+
+	my $status = _storeRow(_buildRow($track, $url, $played, $rating, $clientId));
+
+	if ( !$status ) {
+		$request->addResult('recorded', 0);
+		$request->addResult('status', 'error');
+		$request->setStatusDone();
+		return;
+	}
+
+	$lastReported{$key} = { url => $url, played => $played };
+
+	main::INFOLOG && $log->is_info && $log->info("Recorded reported play ($status): " . (eval { $track->title } || $url) . " client=" . ($clientId // ''));
+
+	$request->addResult('recorded', 1);
+	$request->addResult('status', $status);
+	$request->setStatusDone();
 }
 
 sub _ensureSchema {
